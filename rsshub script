@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# Proxmox VE LXC one-shot installer for RSSHub + Redis (+ optional browserless)
+# Adds .env support (env_file) with either user-supplied or generated template
+
+set -euo pipefail
+
+### -------- Defaults --------
+CTID_DEFAULT=""
+HOSTNAME="rsshub"
+STORAGE=""
+DISK_SIZE="8G"
+MEMORY="1024"
+SWAP="512"
+CORE_COUNT="2"
+BRIDGE="vmbr0"
+IP=""
+GATEWAY=""
+NESTING="1"
+UNPRIV="1"
+PASSWORD=""
+SSH_PUBKEY=""
+HOST_PORT="1200"
+
+ENV_FILE=""            # path on PVE host; if set, will be copied into CT:/opt/rsshub/.env
+MAKE_ENV_TEMPLATE="0"  # if 1, create sane .env template inside the CT
+WITH_BROWSERLESS="0"   # if 1, add browserless service and wire it up
+### --------------------------
+
+usage() {
+  cat <<EOF
+Usage: $0 [options]
+
+Container:
+  -i, --ctid <id>           Set CT ID (default: next free)
+  -n, --hostname <name>     Hostname (default: rsshub)
+  -s, --storage <name>      Proxmox storage for rootfs (e.g. local-lvm)
+  -d, --disk <size>         Disk size (default: 8G)
+  -m, --memory <MB>         RAM in MB (default: 1024)
+  -w, --swap <MB>           Swap in MB (default: 512)
+  -c, --cores <n>           vCPU cores (default: 2)
+  -b, --bridge <vmbrX>      Bridge (default: vmbr0)
+  -a, --ip <CIDR>           Static IP (e.g. 192.168.1.50/24). Omit for DHCP.
+  -g, --gateway <ip>        Gateway (optional for static IP)
+  -u, --unprivileged        Unprivileged CT (default)
+  -U, --privileged          Privileged CT
+  -N, --no-nesting          Disable nesting (default: enabled)
+  -P, --password <pass>     Root password (default: auto-generate)
+  -k, --ssh-key <path>      Inject SSH public key
+
+RSSHub/Docker:
+  -p, --port <port>         Host port -> RSSHub 1200 (default: 1200)
+  -e, --env-file <path>     Use a local .env file from the PVE host
+  -t, --make-env-template   Create a .env template inside the container
+  -B, --with-browserless    Add browserless (headless Chrome) and wire PUPPETEER_WS_ENDPOINT
+
+Other:
+  -h, --help                Show help
+
+Examples:
+  $0 -s local-lvm -t
+  $0 -s local-lvm -e /root/rsshub.env -B
+  $0 -i 123 -n rsshub -s local-lvm -a 192.168.1.50/24 -g 192.168.1.1 -p 8080
+EOF
+}
+
+# --- parse args ---
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i|--ctid) CTID_DEFAULT="$2"; shift 2;;
+    -n|--hostname) HOSTNAME="$2"; shift 2;;
+    -s|--storage) STORAGE="$2"; shift 2;;
+    -d|--disk) DISK_SIZE="$2"; shift 2;;
+    -m|--memory) MEMORY="$2"; shift 2;;
+    -w|--swap) SWAP="$2"; shift 2;;
+    -c|--cores) CORE_COUNT="$2"; shift 2;;
+    -b|--bridge) BRIDGE="$2"; shift 2;;
+    -a|--ip) IP="$2"; shift 2;;
+    -g|--gateway) GATEWAY="$2"; shift 2;;
+    -u|--unprivileged) UNPRIV="1"; shift;;
+    -U|--privileged) UNPRIV="0"; shift;;
+    -N|--no-nesting) NESTING="0"; shift;;
+    -P|--password) PASSWORD="$2"; shift 2;;
+    -k|--ssh-key) SSH_PUBKEY="$2"; shift 2;;
+    -p|--port) HOST_PORT="$2"; shift 2;;
+    -e|--env-file) ENV_FILE="$2"; shift 2;;
+    -t|--make-env-template) MAKE_ENV_TEMPLATE="1"; shift;;
+    -B|--with-browserless) WITH_BROWSERLESS="1"; shift;;
+    -h|--help) usage; exit 0;;
+    *) echo "Unknown option: $1"; usage; exit 1;;
+  esac
+done
+
+# --- sanity checks (host side) ---
+if ! command -v pveam >/dev/null 2>&1; then
+  echo "This script must be run on a Proxmox VE host."; exit 1
+fi
+
+if [[ -n "$ENV_FILE" && ! -f "$ENV_FILE" ]]; then
+  echo "Provided --env-file does not exist: $ENV_FILE"; exit 1
+fi
+
+if [[ -n "$SSH_PUBKEY" && ! -f "$SSH_PUBKEY" ]]; then
+  echo "SSH key file not found: $SSH_PUBKEY"; exit 1
+fi
+
+# choose CTID and storage
+if [[ -z "$CTID_DEFAULT" ]]; then
+  CTID_DEFAULT=$(pvesh get /cluster/nextid)
+fi
+CTID="$CTID_DEFAULT"
+
+if [[ -z "$STORAGE" ]]; then
+  STORAGE=$(pvesm status --verbose | awk '$2 ~ /dir|lvmthin/ {print $1}' | head -n1)
+  [[ -z "$STORAGE" ]] && { echo "Could not auto-detect storage. Use --storage <name>."; exit 1; }
+fi
+
+# template
+TEMPLATE="debian-12-standard_12.2-1_amd64.tar.zst"
+if ! pveam list local | grep -q "$TEMPLATE"; then
+  echo "Downloading LXC template $TEMPLATE to local..."
+  pveam download local $TEMPLATE
+fi
+
+# password
+if [[ -z "$PASSWORD" ]]; then
+  PASSWORD=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
+  AUTOPASS="1"
+else
+  AUTOPASS="0"
+fi
+
+# net
+NETCONF="name=eth0,bridge=${BRIDGE}"
+if [[ -n "$IP" ]]; then
+  NETCONF="${NETCONF},ip=${IP}"
+  [[ -n "$GATEWAY" ]] && NETCONF="${NETCONF},gw=${GATEWAY}"
+else
+  NETCONF="${NETCONF},ip=dhcp"
+fi
+
+echo "Creating CT $CTID on $STORAGE (Debian 12)..."
+pct create "$CTID" "local:vztmpl/$TEMPLATE" \
+  -hostname "$HOSTNAME" \
+  -cores "$CORE_COUNT" \
+  -memory "$MEMORY" \
+  -swap "$SWAP" \
+  -rootfs "${STORAGE}:${DISK_SIZE}" \
+  -net0 "$NETCONF" \
+  -password "$PASSWORD" \
+  -unprivileged "$UNPRIV" \
+  -features "nesting=${NESTING}" \
+  ${SSH_PUBKEY:+-ssh-public-keys "$SSH_PUBKEY"}
+
+pct start "$CTID"
+sleep 5
+
+echo "Installing Docker in CT..."
+pct exec "$CTID" -- bash -lc "
+  set -e
+  apt-get update
+  apt-get -y upgrade
+  apt-get -y install ca-certificates curl gnupg lsb-release
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+  chmod a+r /etc/apt/keyrings/docker.gpg
+  echo \"deb [arch=\$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \$(. /etc/os-release && echo \$VERSION_CODENAME) stable\" > /etc/apt/sources.list.d/docker.list
+  apt-get update
+  apt-get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  systemctl enable --now docker
+"
+
+echo "Preparing docker-compose for RSSHub..."
+pct exec "$CTID" -- bash -lc "
+  set -e
+  mkdir -p /opt/rsshub && cd /opt/rsshub
+  cat > docker-compose.yml <<'YML'
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save 60 1 --loglevel warning
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  rsshub:
+    image: diygod/rsshub:latest
+    depends_on:
+      - redis
+    env_file:
+      - .env
+    environment:
+      # Fallbacks if not provided in .env
+      REDIS_URL: \${REDIS_URL:-redis://redis:6379}
+      CACHE_EXPIRE: \${CACHE_EXPIRE:-300}
+      NODE_ENV: \${NODE_ENV:-production}
+    ports:
+      - "\${HOST_PORT:-${HOST_PORT}}:1200"
+    restart: unless-stopped
+
+  # Optional headless Chrome for routes requiring JS rendering
+  browserless:
+    image: ghcr.io/browserless/chromium:latest
+    environment:
+      CONNECTION_TIMEOUT: 60000
+    restart: unless-stopped
+    deploy:
+      replicas: 0 # will be set to 1 if --with-browserless is used
+
+volumes:
+  redis-data:
+YML
+"
+
+# enable browserless if requested
+if [[ "$WITH_BROWSERLESS" == "1" ]]; then
+  echo "Enabling browserless service and wiring PUPPETEER_WS_ENDPOINT..."
+  pct exec "$CTID" -- bash -lc "
+    set -e
+    sed -i 's/replicas: 0/replicas: 1/' /opt/rsshub/docker-compose.yml
+    # ensure .env exists and set PUPPETEER_WS_ENDPOINT if not present
+    touch /opt/rsshub/.env
+    grep -q '^PUPPETEER_WS_ENDPOINT=' /opt/rsshub/.env || echo 'PUPPETEER_WS_ENDPOINT=ws://browserless:3000' >> /opt/rsshub/.env
+  "
+fi
+
+# handle .env
+if [[ -n "$ENV_FILE" ]]; then
+  echo "Copying provided .env into container..."
+  # pct push copies a file into CT
+  pct push "$CTID" "$ENV_FILE" "/opt/rsshub/.env"
+elif [[ "$MAKE_ENV_TEMPLATE" == "1" ]]; then
+  echo "Creating .env template inside container..."
+  pct exec "$CTID" -- bash -lc "
+    cat > /opt/rsshub/.env <<'ENV'
+# ===== RSSHub .env (template) =====
+# Docs: https://docs.rsshub.app/deploy/
+
+# Basic
+NODE_ENV=production
+HOST_PORT=${HOST_PORT}
+
+# Cache / Redis
+CACHE_EXPIRE=300
+REDIS_URL=redis://redis:6379
+
+# Proxy (optional)
+# PROXY_URI=http://host.docker.internal:7890
+
+# Puppeteer / Headless (optional, auto-wired if --with-browserless)
+# PUPPETEER_WS_ENDPOINT=ws://browserless:3000
+
+# Rate limits (optional)
+# REQUEST_RETRY=2
+# UA=Mozilla/5.0
+
+# Feature toggles
+# ALLOW_ORIGIN=*
+# SENTRY_DSN=
+
+# Example auth tokens / cookies (add only what you need)
+# GITHUB_ACCESS_TOKEN=
+# TWITTER_OAUTH_TOKEN=
+# TWITTER_OAUTH_TOKEN_SECRET=
+# YOUTUBE_KEY=
+# MASTODON_ACCESS_TOKEN=
+# LASTFM_API_KEY=
+# LASTFM_API_SECRET=
+# PIXIV_REFRESHTOKEN=
+# TELEGRAM_TOKEN=
+# TELEGRAM_WEBHOOK=
+# -----------------------------------
+ENV
+  "
+fi
+
+echo "Starting stack..."
+pct exec "$CTID" -- bash -lc "
+  set -e
+  cd /opt/rsshub
+  export HOST_PORT='${HOST_PORT}'
+  docker compose pull
+  docker compose up -d
+"
+
+echo "Container $CTID is ready."
+echo "--------------------------------------------"
+echo "Hostname : $HOSTNAME"
+echo "CTID     : $CTID"
+echo "Storage  : $STORAGE"
+echo "CPU/RAM  : ${CORE_COUNT}c / ${MEMORY}MB"
+echo "Disk     : $DISK_SIZE"
+echo "Port     : ${HOST_PORT} -> CT:1200"
+[[ "$WITH_BROWSERLESS" == "1" ]] && echo "Browserless: enabled (ws://browserless:3000)"
+if [[ "${AUTOPASS:-0}" == "1" ]]; then
+  echo "Root password (auto-generated): $PASSWORD"
+fi
+echo "Open: http://<Proxmox-host-IP>:${HOST_PORT}"
+echo "To enter CT: pct enter $CTID"
